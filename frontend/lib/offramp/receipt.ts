@@ -127,24 +127,63 @@ export const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Strips all sensitive keys from a plain-object record (top-level only).
- * Returns a new object; the original is not mutated.
+ * Strips all sensitive keys from a plain-object record, recursively into
+ * nested objects and arrays. Returns a new structure; the original is not
+ * mutated. Array elements that are plain objects are redacted in place;
+ * primitive array elements are kept as-is.
  */
 export function redactSensitiveKeys(
   record: Record<string, unknown>
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (!SENSITIVE_KEYS.has(key)) {
-      out[key] = value;
-    }
-  }
-  return out;
+  return redactDeep(record) as Record<string, unknown>;
 }
 
-// ---------------------------------------------------------------------------
-// Assembly input types
-// ---------------------------------------------------------------------------
+function redactDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(redactDeep);
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (!SENSITIVE_KEYS.has(key)) {
+        out[key] = redactDeep(val);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * The set of SEP-24 statuses the anchor reports for each terminal outcome.
+ * A `completed` receipt is only issued when the anchor also confirms
+ * `completed`; a mismatch drops to `error` so the receipt is never
+ * more optimistic than what the anchor actually reported.
+ */
+const TERMINAL_STATUS_ANCHOR_VALUES: Record<OfframpTerminalStatus, ReadonlySet<string>> = {
+  completed: new Set(["completed"]),
+  refunded: new Set(["refunded"]),
+  error: new Set(["error", "expired", "no_market", "too_small", "too_large"]),
+};
+
+/**
+ * Cross-checks the caller-supplied terminalStatus against the anchor's
+ * own `status` field. If the anchor disagrees (e.g. still pending, or
+ * reports a different terminal state), downgrades to `error` so the
+ * receipt is never more optimistic than what the anchor confirmed.
+ */
+function verifyTerminalStatus(
+  claimed: OfframpTerminalStatus,
+  anchorStatus: string | undefined
+): OfframpTerminalStatus {
+  if (!anchorStatus) return claimed;
+  const allowed = TERMINAL_STATUS_ANCHOR_VALUES[claimed];
+  if (allowed.has(anchorStatus)) return claimed;
+  // Anchor status disagrees — downgrade to error so the receipt is honest.
+  return "error";
+}
+
+
 
 /** Raw SEP-24 transaction data as returned by the anchor's /transaction endpoint. */
 export interface Sep24TransactionPayload {
@@ -173,7 +212,9 @@ export interface AnchorInfo {
   domain?: string | null;
 }
 
-/** Input to assembleReceipt — caller supplies already-fetched data. */
+// ---------------------------------------------------------------------------
+// Assembly input types
+// ---------------------------------------------------------------------------
 export interface ReceiptInput {
   withdrawals: OfframpWithdrawal[];
   asset: string;
@@ -226,6 +267,15 @@ export function assembleReceipt(input: ReceiptInput): OfframpReceipt {
 
   const statusHistory = safeStatusHistory(sep24Transaction.status_history);
 
+  // Cross-check the caller-supplied terminal status against the anchor's own
+  // `status` field. The anchor is the authority; a mismatch (e.g. still
+  // pending, or reports a different terminal state) downgrades to "error" so
+  // the receipt is never more optimistic than what the anchor confirmed.
+  const verifiedStatus = verifyTerminalStatus(
+    input.terminalStatus,
+    typeof sep24Transaction.status === "string" ? sep24Transaction.status : undefined
+  );
+
   return {
     schema_version: RECEIPT_SCHEMA_VERSION,
     stream_ids: streamIds,
@@ -238,7 +288,7 @@ export function assembleReceipt(input: ReceiptInput): OfframpReceipt {
     anchor_name: optionalString(anchor.name),
     anchor_domain: optionalString(anchor.domain),
     sep24_transaction_id: sep24Transaction.id,
-    terminal_status: input.terminalStatus,
+    terminal_status: verifiedStatus,
     amount_out: optionalString(sep24Transaction.amount_out),
     fee: optionalString(sep24Transaction.amount_fee),
     quoted_amount_out: optionalString(sep24Transaction.quoted_amount_out),

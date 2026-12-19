@@ -128,13 +128,21 @@ describe("assembleReceipt — basic assembly", () => {
   });
 
   it("marks terminal status for refunded cash-outs", () => {
-    const refunded = { ...fixtureReceiptInput, terminalStatus: "refunded" as const };
+    const refunded = {
+      ...fixtureReceiptInput,
+      terminalStatus: "refunded" as const,
+      sep24Transaction: { ...fixtureSep24Transaction, status: "refunded" },
+    };
     const receipt = assembleReceipt(refunded);
     assert.equal(receipt.terminal_status, "refunded");
   });
 
   it("marks terminal status for error cash-outs", () => {
-    const errored = { ...fixtureReceiptInput, terminalStatus: "error" as const };
+    const errored = {
+      ...fixtureReceiptInput,
+      terminalStatus: "error" as const,
+      sep24Transaction: { ...fixtureSep24Transaction, status: "error" },
+    };
     const receipt = assembleReceipt(errored);
     assert.equal(receipt.terminal_status, "error");
   });
@@ -151,8 +159,69 @@ describe("assembleReceipt — basic assembly", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Redaction tests — the key requirement from the issue
+// Terminal status verification tests
 // ---------------------------------------------------------------------------
+
+describe("assembleReceipt — terminal status verification", () => {
+  it("keeps 'completed' when anchor also reports completed", () => {
+    const receipt = assembleReceipt(fixtureReceiptInput); // status: "completed"
+    assert.equal(receipt.terminal_status, "completed");
+  });
+
+  it("downgrades to 'error' when caller says completed but anchor says pending_anchor", () => {
+    const mismatch = {
+      ...fixtureReceiptInput,
+      terminalStatus: "completed" as const,
+      sep24Transaction: { ...fixtureSep24Transaction, status: "pending_anchor" },
+    };
+    const receipt = assembleReceipt(mismatch);
+    assert.equal(receipt.terminal_status, "error",
+      "anchor disagreement must downgrade to error — never produce a completed receipt for a non-completed anchor status");
+  });
+
+  it("downgrades to 'error' when caller says refunded but anchor says completed", () => {
+    const mismatch = {
+      ...fixtureReceiptInput,
+      terminalStatus: "refunded" as const,
+      sep24Transaction: { ...fixtureSep24Transaction, status: "completed" },
+    };
+    const receipt = assembleReceipt(mismatch);
+    assert.equal(receipt.terminal_status, "error");
+  });
+
+  it("keeps 'refunded' when anchor also reports refunded", () => {
+    const refunded = {
+      ...fixtureReceiptInput,
+      terminalStatus: "refunded" as const,
+      sep24Transaction: { ...fixtureSep24Transaction, status: "refunded" },
+    };
+    const receipt = assembleReceipt(refunded);
+    assert.equal(receipt.terminal_status, "refunded");
+  });
+
+  it("keeps 'error' for any anchor error-class status", () => {
+    for (const status of ["error", "expired", "no_market", "too_small", "too_large"]) {
+      const errored = {
+        ...fixtureReceiptInput,
+        terminalStatus: "error" as const,
+        sep24Transaction: { ...fixtureSep24Transaction, status },
+      };
+      const receipt = assembleReceipt(errored);
+      assert.equal(receipt.terminal_status, "error", `expected error for anchor status ${status}`);
+    }
+  });
+
+  it("trusts caller when anchor status is absent (no cross-check possible)", () => {
+    const noStatus = {
+      ...fixtureReceiptInput,
+      sep24Transaction: { id: "txn-no-status" } as typeof fixtureSep24Transaction,
+    };
+    const receipt = assembleReceipt(noStatus);
+    assert.equal(receipt.terminal_status, fixtureReceiptInput.terminalStatus);
+  });
+});
+
+
 
 describe("redactSensitiveKeys — strips all PII/token fields", () => {
   it("strips every key listed in SENSITIVE_KEYS even when present in source payload", () => {
@@ -181,6 +250,40 @@ describe("redactSensitiveKeys — strips all PII/token fields", () => {
 
   it("handles an empty record", () => {
     assert.deepEqual(redactSensitiveKeys({}), {});
+  });
+
+  it("strips sensitive keys nested inside a child object", () => {
+    const nested = {
+      id: "txn-nested",
+      kyc_data: {
+        first_name: "Alice",
+        last_name: "Smith",
+        safe_field: "keep-me",
+      },
+    };
+    const redacted = redactSensitiveKeys(nested) as {
+      kyc_data: { first_name?: unknown; last_name?: unknown; safe_field?: unknown };
+    };
+    assert.ok(!("first_name" in redacted.kyc_data), "first_name must be stripped from nested object");
+    assert.ok(!("last_name" in redacted.kyc_data), "last_name must be stripped from nested object");
+    assert.equal(redacted.kyc_data.safe_field, "keep-me");
+  });
+
+  it("strips sensitive keys nested inside an array of objects", () => {
+    const withArray = {
+      id: "txn-array",
+      kyc_steps: [
+        { step: "identity", ssn: "123-45-6789", status: "verified" },
+        { step: "bank", bank_account_number: "9999", status: "verified" },
+      ],
+    };
+    const redacted = redactSensitiveKeys(withArray) as {
+      kyc_steps: Array<Record<string, unknown>>;
+    };
+    assert.ok(!("ssn" in redacted.kyc_steps[0]), "ssn must be stripped from array element");
+    assert.equal(redacted.kyc_steps[0].status, "verified");
+    assert.ok(!("bank_account_number" in redacted.kyc_steps[1]), "bank_account_number must be stripped");
+    assert.equal(redacted.kyc_steps[1].status, "verified");
   });
 
   it("covers the full SENSITIVE_KEYS set — no gaps for known-sensitive keys", () => {

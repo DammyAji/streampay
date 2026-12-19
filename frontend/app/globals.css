@@ -1832,11 +1832,20 @@ progress::-moz-progress-bar {
     page-break-inside: avoid;
   }
 
-  /* Hide interactive controls in print view. */
+  /* Hide interactive controls in print view, but keep status alerts visible. */
   .offramp-receipt-export .row,
-  .offramp-receipt-export [role="status"],
-  .offramp-receipt-export [role="alert"] {
+  .offramp-receipt-export [role="status"] {
     display: none !important;
+  }
+
+  /* Terminal-state alert (refunded / error) must be visible in print. */
+  .offramp-receipt-export [role="alert"] {
+    display: block !important;
+    color: #000 !important;
+    border: 1px solid #999;
+    padding: 6px 10px;
+    margin-bottom: 8px;
+    font-weight: 600;
   }
 }
 
