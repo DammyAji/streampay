@@ -13,6 +13,8 @@
  */
 
 import { NETWORK_LABEL, isNativeXlm } from "./stellar";
+import { deriveKind, mapTrustlineStatus } from "./asset-meta-helpers.ts";
+export { deriveKind, mapTrustlineStatus } from "./asset-meta-helpers.ts";
 
 /** Trustline state from the perspective of a known connected account. */
 export type TrustlineStatus =
@@ -49,9 +51,6 @@ export interface ExtendedAssetMeta {
   /** Categorises the token for rendering decisions. */
   kind: TokenKind;
 }
-
-/** Milliseconds to wait for a home-domain lookup before giving up. */
-const HOME_DOMAIN_TIMEOUT_MS = 4_000;
 
 /** Horizon base URL — read from env, falls back to testnet public. */
 const HORIZON_URL =
@@ -102,23 +101,39 @@ async function fetchHomeDomain(issuer: string): Promise<string | undefined> {
 }
 
 /**
+ * Result of an issuer check simulation.
+ *
+ * - `{ checked: true; issuer: string }` — simulation ran, contract is a SAC.
+ * - `{ checked: true; issuer: null }` — simulation ran, contract has no issuer
+ *   method; it is a pure Soroban token.
+ * - `{ checked: false }` — simulation could not run (RPC unavailable, network
+ *   misconfiguration, etc.); the caller must NOT label the token as verified.
+ */
+type IssuerCheckResult =
+  | { checked: true; issuer: string | null }
+  | { checked: false };
+
+/**
  * Determines whether a token contract is a classic Stellar Asset Contract (SAC)
  * and returns the classic issuer address if so.
  *
- * SAC contract addresses on Stellar are deterministically derived from the
- * asset and network. We detect them by calling `issuer()` on the token contract
- * via Soroban simulation — a SAC exposes this method; a pure Soroban token does
- * not. Falls back to null on any error.
+ * SAC contracts expose an `issuer()` method; pure Soroban tokens do not.
+ * We detect this via Soroban simulation. When the simulation cannot run
+ * (e.g. no RPC URL configured for the current network), we return
+ * `checked: false` so the caller can mark the result as unverified.
  */
-async function fetchClassicIssuer(contractId: string): Promise<string | null> {
+async function fetchClassicIssuer(contractId: string): Promise<IssuerCheckResult> {
   try {
     // Dynamic import keeps the heavy Stellar SDK out of the extended bundle
     // path when only native-XLM metadata is needed.
     const { simulateTokenRead } = await import("./stellar-token-sim");
     const issuer = await simulateTokenRead(contractId, "issuer");
-    return issuer ?? null;
+    return { checked: true, issuer: issuer ?? null };
   } catch {
-    return null;
+    // simulateTokenRead throws when no RPC URL is configured for the network.
+    // Surface that as an unchecked result so we never label an unverified
+    // token as "Soroban-native verified".
+    return { checked: false };
   }
 }
 
@@ -149,15 +164,7 @@ async function fetchTrustlineStatus(
       }>;
     };
     if (!Array.isArray(data.balances)) return "unknown";
-    for (const bal of data.balances) {
-      if (
-        bal.asset_code === code &&
-        bal.asset_issuer === issuer
-      ) {
-        return bal.is_authorized ? "authorized" : "exists";
-      }
-    }
-    return "none";
+    return mapTrustlineStatus(data.balances, code, issuer);
   } catch {
     return "unknown";
   }
@@ -244,9 +251,26 @@ async function resolveExtendedMeta(
   const { fetchAssetMeta } = await import("./stellar");
   const base = await fetchAssetMeta(contractId);
 
-  // Attempt to discover a classic issuer (SAC detection)
-  const issuer = await fetchClassicIssuer(contractId);
-  const kind: TokenKind = issuer ? "classic" : "soroban-native";
+  // Attempt to discover a classic issuer (SAC detection).
+  // If the check could not run (e.g. no RPC URL on mainnet), mark as unverified
+  // rather than silently labelling the token "soroban-native verified".
+  const issuerResult = await fetchClassicIssuer(contractId);
+
+  if (!issuerResult.checked) {
+    // Simulation unavailable — we cannot distinguish a SAC from a pure Soroban
+    // token. Return unverified so the card warns the user.
+    return {
+      code: base.code,
+      decimals: base.decimals,
+      contractId,
+      trustlineStatus: "unknown",
+      verified: false,
+      kind: "unknown",
+    };
+  }
+
+  const issuer = issuerResult.issuer;
+  const kind: TokenKind = deriveKind(issuer, false);
 
   // Home domain — only for classic assets with a known issuer
   let homeDomain: string | undefined;
@@ -258,9 +282,6 @@ async function resolveExtendedMeta(
   let trustlineStatus: TrustlineStatus = "unknown";
   if (issuer && connectedAccount) {
     trustlineStatus = await fetchTrustlineStatus(issuer, base.code, connectedAccount);
-  } else if (!issuer && connectedAccount) {
-    // Pure Soroban token: no trustline concept
-    trustlineStatus = "unknown";
   }
 
   return {

@@ -15,13 +15,19 @@ import {
   Contract,
 } from "@stellar/stellar-sdk";
 
-const RPC_URL =
+const IS_MAINNET = process.env.NEXT_PUBLIC_NETWORK === "PUBLIC";
+
+/**
+ * RPC URL must be provided explicitly via NEXT_PUBLIC_SOROBAN_RPC_URL.
+ * On mainnet we never fall back to a testnet endpoint — that would query
+ * the wrong network silently. On testnet the public endpoint is a safe
+ * default for development.
+ */
+const RPC_URL: string | null =
   process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ||
-  "https://soroban-testnet.stellar.org";
-const NETWORK =
-  process.env.NEXT_PUBLIC_NETWORK === "PUBLIC"
-    ? Networks.PUBLIC
-    : Networks.TESTNET;
+  (IS_MAINNET ? null : "https://soroban-testnet.stellar.org");
+
+const NETWORK = IS_MAINNET ? Networks.PUBLIC : Networks.TESTNET;
 
 const DUMMY_SOURCE = new Account(
   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
@@ -37,6 +43,14 @@ export async function simulateTokenRead(
   contractId: string,
   method: string
 ): Promise<string | null> {
+  if (!RPC_URL) {
+    // Mainnet with no explicit RPC URL — refuse to silently use the wrong
+    // network. The caller treats null as "unknown", which is correct.
+    throw new Error(
+      "NEXT_PUBLIC_SOROBAN_RPC_URL is not set. " +
+        "Provide a mainnet RPC URL — do not fall back to testnet on mainnet."
+    );
+  }
   try {
     const server = new rpc.Server(RPC_URL);
     const tx = new TransactionBuilder(DUMMY_SOURCE, {
